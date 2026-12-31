@@ -368,9 +368,10 @@ const erlc = (() => {
   const MESSAGES = {
     1001: 'ER:LC could not reach the private server. Try again shortly.',
     2000: 'No ER:LC server key is set.', 2001: 'The ER:LC server key is not in the right format.',
-    2002: 'The ER:LC server key is invalid or has expired.', 2004: 'This server key is banned from the ER:LC API.',
+    2002: 'The ER:LC server key is invalid or has expired.', 2003: 'ERLC_API_KEY is not valid. Leave it empty unless you registered an application with ER:LC.', 2004: 'This server key is banned from the ER:LC API.',
     2005: 'ER:LC requires an API key for this connection. Set ERLC_API_KEY.',
     3001: 'That is not a valid command.', 3002: 'The private server is offline or has no players in it.',
+    4000: 'ER:LC says this server key is not allowed to run commands on this server.',
     4001: 'The ER:LC API is rate limiting the bot. Try again shortly.', 4002: 'ER:LC does not allow that command to be run remotely.',
     4003: 'ER:LC blocked the text in that message.', 9999: 'The in-game module is outdated. Everyone has to leave the private server and rejoin.',
   };
@@ -379,11 +380,15 @@ const erlc = (() => {
     constructor(message, status, code) { super(message); this.status = status; this.code = code; }
   }
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-  let blockedUntil = 0;
+  /* Commands and server information have separate limits, so a refused command never stops the rest from working. */
+  const blocked = { read: 0, command: 0 };
+  const KEY_PROBLEMS = [2001, 2002, 2003, 2004, 2005];
+  const withCode = (text, code) => (code ? `${text} (ER:LC error ${code})` : text);
 
   async function request(method, route, body) {
     if (!config.erlc.key) throw new ErlcError('ER:LC is not connected. Set ERLC_SERVER_KEY in the .env file.', 0, 2000);
-    if (Date.now() < blockedUntil) throw new ErlcError(MESSAGES[4001], 429, 4001);
+    const bucket = method === 'POST' ? 'command' : 'read';
+    if (Date.now() < blocked[bucket]) throw new ErlcError(`${MESSAGES[4001]} Ready in ${Math.ceil((blocked[bucket] - Date.now()) / 1000)} seconds.`, 429, 4001);
     let response;
     try {
       response = await fetch(config.erlc.base + route, {
@@ -403,13 +408,14 @@ const erlc = (() => {
     if (response.ok) return data;
     if (response.status === 429) {
       const seconds = Number(data?.retry_after ?? response.headers.get('retry-after')) || 10;
-      blockedUntil = Date.now() + seconds * 1000;
-    } else if (response.status === 401 || response.status === 403) {
-      blockedUntil = Date.now() + 300_000; // repeated 403s get the bot blocked, so back off
+      blocked[bucket] = Date.now() + seconds * 1000;
+    } else if (KEY_PROBLEMS.includes(data?.code) || (response.status === 403 && !data?.code && bucket === 'read')) {
+      blocked.read = blocked.command = Date.now() + 60_000; // asking again and again with a bad key gets the bot blocked
     }
-    const fallback = response.status === 403 ? MESSAGES[2002] : response.status === 422 ? MESSAGES[3002]
+    const fallback = response.status === 403 ? (data?.message || 'ER:LC refused the request.') : response.status === 422 ? MESSAGES[3002]
       : response.status === 429 ? MESSAGES[4001] : data?.message || `ER:LC returned an error (${response.status}).`;
-    throw new ErlcError(MESSAGES[data?.code] ?? fallback, response.status, data?.code);
+    console.warn(`[erlc] ${method} ${route.split('?')[0]} failed: status ${response.status}, code ${data?.code ?? 'none'}, ${data?.message ?? 'no message'}`);
+    throw new ErlcError(withCode(MESSAGES[data?.code] ?? fallback, data?.code), response.status, data?.code);
   }
 
   const person = value => {
@@ -457,7 +463,7 @@ const erlc = (() => {
   function command(value) {
     const job = tail.then(async () => {
       const send = async () => {
-        await sleep(Math.max(0, nextCommandAt - Date.now(), Math.min(30_000, blockedUntil - Date.now())));
+        await sleep(Math.max(0, nextCommandAt - Date.now(), Math.min(30_000, blocked.command - Date.now())));
         nextCommandAt = Date.now() + COMMAND_GAP_MS;
         return request('POST', '/v2/server/command', { command: value });
       };
