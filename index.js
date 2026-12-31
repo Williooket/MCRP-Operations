@@ -28,6 +28,8 @@ const config = (() => {
   if (require('node:fs').existsSync(envFile)) process.loadEnvFile(envFile);
 
   const str = (key, fallback = '') => (process.env[key] ?? '').trim() || fallback;
+  /* Keys never contain spaces, quotes or hidden characters, so anything like that came along by accident when pasting. */
+  const secret = key => str(key).replace(new RegExp(`^\\s*["']?${key}\\s*=`), '').replace(/[^\x21-\x7e]|["'`<>]/g, '');
   const ids = key => str(key).split(/[\s,]+/).filter(v => /^\d{15,22}$/.test(v));
   const id = key => ids(key)[0] ?? null;
   const words = (key, fallback) => str(key, fallback).split(',').map(v => v.trim()).filter(Boolean);
@@ -91,8 +93,8 @@ const config = (() => {
     },
 
     erlc: {
-      key: str('ERLC_SERVER_KEY'),
-      apiKey: str('ERLC_API_KEY'),
+      key: secret('ERLC_SERVER_KEY'),
+      apiKey: secret('ERLC_API_KEY'),
       base: str('ERLC_API_BASE', 'https://api.erlc.gg').replace(/\/+$/, ''),
       infoRoles: ids('ERLC_INFO_ROLE_IDS'),
       playerRoles: ids('PLAYER_VIEW_ROLE_IDS'),
@@ -2267,6 +2269,8 @@ async function onReady(client) {
   await guild.members.fetch().catch(error => console.warn(`[bot] Could not load members: ${error.message}`));
   for (const feature of features) feature.ready?.(client);
   console.log(`[bot] ${client.user.tag} is online in ${guild.name} with ${commands.size} commands.`);
+  const { key, apiKey } = config.erlc;
+  if (key) console.log(`[erlc] Server key loaded: ${key.length} characters, ${key.includes('-') ? 'with' : 'without'} a dash.${apiKey ? ' ERLC_API_KEY is also set. Leave it empty unless you registered an application with ER:LC.' : ''}`);
   const missing = missingSettings();
   if (missing.length) console.warn(`[setup] These settings are still empty in .env:\n  - ${missing.join('\n  - ')}`);
   const lost = Object.entries(config.icons).filter(([name, value]) => value && !ui.icon(name)).map(([name]) => name);
@@ -2295,7 +2299,16 @@ if (require.main === module) {
     console.error('[setup] Fill in DISCORD_TOKEN and GUILD_ID in the .env file.');
     process.exit(1);
   }
-  createClient().login(config.token).catch(error => {
+  const client = createClient();
+  // Hosts such as Railway stop the old copy this way on every update. Leaving cleanly keeps it from being shown as a crash.
+  for (const signal of ['SIGTERM', 'SIGINT']) {
+    process.once(signal, () => {
+      console.log('[bot] The host asked this copy to stop, so it is shutting down. This is normal during an update.');
+      Promise.resolve(client.destroy()).catch(() => {}).finally(() => process.exit(0));
+      setTimeout(() => process.exit(0), 3000).unref();
+    });
+  }
+  client.login(config.token).catch(error => {
     console.error(/disallowed intents/i.test(error.message)
       ? '[setup] Turn on "Server Members Intent" and "Message Content Intent" in the Discord Developer Portal under Bot, then restart.'
       : `[bot] Could not log in: ${error.message}`);
